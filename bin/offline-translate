@@ -726,7 +726,7 @@ def launch_setup():
                      stderr=subprocess.DEVNULL)
 
 
-def download(url, dest, size, sha256=None, sha1_git=None):
+def download(url, dest, size, sha256=None, sha1_git=None, seconds=None):
     """Fetch exactly `size` bytes with a matching digest, within an overall deadline."""
     import urllib.request
     if dest.is_file() and verify(dest, sha256, sha1_git):
@@ -734,9 +734,14 @@ def download(url, dest, size, sha256=None, sha1_git=None):
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     print(f"Downloading {dest.name}…", flush=True)
-    # The socket timeout only bounds each read; this bounds the whole download
-    # (an average of at least 100 kB/s, plus ten minutes).
-    deadline = time.monotonic() + 600 + size / 100_000
+    # The socket timeout only bounds each recv; a timer bounds the whole download,
+    # connect and headers included (an average of at least 100 kB/s, plus ten minutes).
+    # SIGALRM interrupts whatever call is blocked, so a trickling server can't stretch it.
+    # Main thread only: setup is a CLI command.
+    def expired(*_):
+        raise TimeoutError("took too long")
+    old = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds or 600 + size / 100_000)
     try:
         with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
             got, last = 0, -1
@@ -744,16 +749,18 @@ def download(url, dest, size, sha256=None, sha1_git=None):
                 got += len(chunk)
                 if got > size:
                     raise ValueError(f"more than the expected {size} bytes")
-                if time.monotonic() > deadline:
-                    raise TimeoutError("took too long")
                 f.write(chunk)
                 pct = got * 100 // size
                 if pct != last and pct % 5 == 0:
                     print(f"  {pct}% of {size / 1e9:.2f} GB", flush=True)
                     last = pct
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError) as e:  # TimeoutError is an OSError
+        signal.setitimer(signal.ITIMER_REAL, 0)
         part.unlink(missing_ok=True)
         sys.exit(f"Download of {dest.name} failed: {e}")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
     if not verify(part, sha256, sha1_git):
         part.unlink()
         sys.exit(f"Checksum mismatch for {dest.name}; download removed")

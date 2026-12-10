@@ -506,12 +506,19 @@ class Download(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
                 try:
+                    if self.path == "/stall":  # never gets to the headers
+                        time.sleep(5)
+                    self.send_response(200)
+                    self.end_headers()
+                    if self.path == "/trickle":  # always making progress, never finishing
+                        for i in range(50):
+                            self.wfile.write(body[i:i + 1])
+                            self.wfile.flush()
+                            time.sleep(0.1)
                     self.wfile.write(body * (3 if self.path == "/big" else 1))
                 except OSError:
-                    pass  # the client hung up on an oversized body, as it should
+                    pass  # the client hung up, as it should
 
             def log_message(self, *args):
                 pass
@@ -535,17 +542,15 @@ class Download(unittest.TestCase):
         self.assertIn("more than the expected", str(e.exception))
         self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
 
-    def test_overall_deadline(self):
-        real, calls = ot.time.monotonic, []
-        # The first call sets the deadline; every later one is hours past it.
-        ot.time.monotonic = lambda: real() + (10_000 if calls.append(1) or len(calls) > 1 else 0)
-        try:
-            with self.assertRaises(SystemExit) as e:
-                ot.download(self.url + "/ok", self.dest, len(self.body), sha256=self.sha)
-        finally:
-            ot.time.monotonic = real
-        self.assertIn("took too long", str(e.exception))
-        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
+    def test_overall_deadline_covers_headers_and_a_trickling_body(self):
+        for path in ("/stall", "/trickle"):
+            with self.subTest(path), self.assertRaises(SystemExit) as e:
+                start = time.monotonic()
+                ot.download(self.url + path, self.dest, len(self.body), sha256=self.sha, seconds=1)
+            self.assertIn("took too long", str(e.exception))
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
+        self.assertEqual(ot.signal.getitimer(ot.signal.ITIMER_REAL), (0.0, 0.0))
 
 
 class FirstRunHint(Isolated):
